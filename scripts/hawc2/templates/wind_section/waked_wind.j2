@@ -1,0 +1,27 @@
+begin wind; 
+  density 1.225;
+  wsp	{{wsp}};
+  tint 1.0;
+  horizontal_input 1;  0=false, 1=true
+  windfield_rotations 0.0 0.0 0.0;    yaw, tilt, rotation
+  center_pos0	{{center_pos0_x}} {{center_pos0_y}} {{center_pos0_z}};
+  shear_format 3 0.0;  0=none,1=constant,2=log,3=power,4=linear
+  turb_format 1;  0=none, 1=mann,2=flex
+  tower_shadow_method 3;  0=none, 1=potential flow, 2=jet, 3=potential_2
+  begin mann;
+    filename_u  {{filename_u}};
+    filename_v  {{filename_v}};
+    filename_w  {{filename_w}};
+    box_dim_u   {{Nx}} {{dx}};
+    box_dim_v   {{Ny}} {{dy}};
+    box_dim_w   {{Nz}} {{dz}};
+    dont_scale  1;
+    box_front first_plane;
+  end mann;
+  begin tower_shadow_potential_2; 
+    tower_mbdy_link tower;
+    nsec 2;
+    radius 0.0 5.0;  radius at base
+    radius 149.386  3.5;
+  end tower_shadow_potential_2;
+end wind;

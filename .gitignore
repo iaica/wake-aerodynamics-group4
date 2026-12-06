@@ -2,6 +2,9 @@
 temp/
 presentations/wake_aerodynamics_group4.pptx
 
+# HAWC2 run folders (turbulence boxes and results, from scripts/hawc2/make_hawc2_boxes.py)
+scripts/hawc2/runs/
+
 # Operating system files
 .DS_Store
 Thumbs.db
