@@ -23,10 +23,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import xarray as xr
 
-from sigma_fix_fit import (DATA, DEFICIT_LIM, DEFICIT_LIM_NORM, REPO, U_LIM,
+from scripts.les_data_analysis.sigma_fix_fit import (DATA, DEFICIT_LIM, DEFICIT_LIM_NORM, REPO, U_LIM,
                            U_LIM_NORM, load_aligned, plot_gaussian_fits,
                            plot_plane)
-from sigma_meandering import (plot_histogram_with_gaussian_fit_from_wake_centres,
+from scripts.les_data_analysis.sigma_meandering import (plot_histogram_with_gaussian_fit_from_wake_centres,
                               wake_centre)
 
 
@@ -108,6 +108,20 @@ def moving_frame_std(U, yc, zc, y_new, z_new):
     var = np.maximum(U_sq_sum / n - (U_sum / n) ** 2, 0.0)  # guard against round-off below 0
     return xr.DataArray(np.sqrt(var), coords={"z": z_new, "y": y_new},
                         dims=("z", "y"), name=f"{U.name}_moving_std")
+
+def moving_frame_mean(U, yc, zc, y_new, z_new, min_coverage=0.8):
+    """Time average of U in the frame moving with the wake centre (yc, zc) [m].
+    Points with data in fewer than min_coverage of the frames become NaN."""
+    U_sum = np.zeros((len(z_new), len(y_new)))
+    count = np.zeros_like(U_sum)
+    for i in range(U.sizes["t"]):
+        frame = U.isel(t=i).interp(y=y_new + yc[i], z=z_new + zc[i]).values
+        ok = np.isfinite(frame)
+        U_sum[ok] += frame[ok]
+        count[ok] += 1
+    mean = np.where(count >= min_coverage * U.sizes["t"], U_sum / np.maximum(count, 1), np.nan)
+    return xr.DataArray(mean, coords={"z": z_new, "y": y_new}, dims=("z", "y"),
+                        name=f"{U.name}_moving_mean")
 
 
 def relabel_moving(fig, norm=False, profile_dim=None):

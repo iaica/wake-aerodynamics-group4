@@ -31,10 +31,15 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import xarray as xr
 
-from sigma_fix_fit import load_aligned, plot_plane
-from sigma_moving_fit import (common_grid, load_frames, moving_frame_std,
-                              relabel_moving, wake_centres)
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # project root
+
+from scripts.les_data_analysis.sigma_fix_fit import load_aligned, plot_plane
+from scripts.les_data_analysis.sigma_moving_fit import (common_grid, load_frames, moving_frame_std,
+                                                        relabel_moving, wake_centres)
 
 REPO = Path(__file__).resolve().parents[2]
 DATA = Path(r"C:/Users/iaica/OneDrive - Vestas Wind Systems A S/PhD/courses/Wake aerodynamics_special course/wake-aerodynamics-group4/data/test_les_data")
@@ -167,7 +172,7 @@ def main():
                        "free": moving_frame_std(f_free, yc, zc, y_new, z_new)},
         }
         for frame in sigma.values():
-            frame["add"] = added_sigma(frame["wake"], frame["free"])
+            frame["add"] = added_sigma(frame["wake"], frame["free"]).fillna(0)
 
         titles = {"free": f"free-stream $\\sigma_{c}$", "wake": f"$\\sigma_{c}$",
                   "add": f"wake-added $\\sigma_{c}$"}

@@ -204,7 +204,7 @@ def define_inflow_profile(ds_up, U_da):
     return U0_z, U0_prof
 
 def wake_deficit_fixed_frame(U_da, U0_prof, Yc):
-    """Compute the wake deficit in the fixed frame."""
+    """Compute the wake deficit in the fixed frame in the horizontal plane at hub height."""
     # Find the wake velocity at hub height (z=0)
     iz_hub = np.argmin(np.abs(U_da.z.values - 0.0))
     U_hub = U_da.values[:, iz_hub, :]           # (nt, ny)
@@ -243,6 +243,11 @@ def Convolution_with_histogram(dU_mov, p_eta, dy):
     weights = p_eta * dy                             # = fraction of frames per bin, sums to 1
     dU_pred = np.convolve(dU_mov_filled, weights, mode="same")   # (ny,)
     return dU_pred
+
+def save_statistics_to_csv():
+    """Save the statistics of the wake centre distribution to a CSV file."""
+    # This function would implement the logic to save the statistics to a CSV file.
+    pass
 
 if __name__ == "__main__":
 
