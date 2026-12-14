@@ -60,11 +60,15 @@ def gaussian(s, A, mu, sigma):
     return A * np.exp(-0.5 * ((s - mu) / sigma) ** 2)  # Force mu to be 0? wake center at rotor center
 
 
-def load_aligned(fn_wake, fn_free):
+def load_aligned(fn_wake, fn_free, parse=False):
     """Open both planes, cut them to a common y-z extent and put the free
     stream on the wake grid."""
-    ds_wake = xr.open_dataset(fn_wake)
-    ds_free = xr.open_dataset(fn_free)
+    if parse is True:
+        ds_wake = xr.open_dataset(fn_wake)
+        ds_free = xr.open_dataset(fn_free)
+    else:
+        ds_wake = fn_wake
+        ds_free = fn_free
 
     y_min = max(ds_wake.y.min().item(), ds_free.y.min().item())
     y_max = min(ds_wake.y.max().item(), ds_free.y.max().item())
