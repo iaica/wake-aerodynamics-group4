@@ -252,7 +252,8 @@ if __name__ == "__main__":
     U_c = float(U_moving_mean.where(r < R).mean())
 
     # Generate the Isotropic Mann box for the added turbulence
-    box = generate_unit_box(U_rec.t.values, U_rec.y.values, U_rec.z.values, U_c=U_c, L=0.5 * R)
+    # L = D/16, the Dynamiks default (AutoScalingIsotropicMannTurbulence)
+    box = generate_unit_box(U_rec.t.values, U_rec.y.values, U_rec.z.values, U_c=U_c, L=2 * R / 16)
 
     # Place the moving-frame std on the meandering wake centre
     env_u = place_on_centre(sigma_add["u"], U_up, yc, zc)
