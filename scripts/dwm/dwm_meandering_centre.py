@@ -13,13 +13,19 @@ Model set-up
 ------------
 - Particle motion: `dynamiks.dwm.particle_motion_models.ParticleMotionModel`.
   Lateral particle velocities are the low-pass filtered v, w at the particle
-  position; the x speed, temporal filter and spatial filter are CLI options.
-- Deficit: `jDWMAinslieGenerator`. The deficit does not move the particles
-  (`include_wakes=False`), so it has no effect on the wake centre; it is only
-  required to run the simulation. Added turbulence is switched off by default;
-  --added-turbulence mann uses the Dynamiks default
-  (SynchronizedAutoScalingIsotropicMannTurbulence). It changes the DWM flow field (and so
-  the deficit-based wake centre and mean deficit), not the particle path.
+  position; the x speed, temporal filter and spatial filter are CLI options. The default
+  temporal filter is the Larsen et al. (2008) cut-off U/(2D), as in Steiner et al. (2026).
+- Deficit: `jDWMAinslieGenerator`. The eddy-viscosity model is a CLI option (--viscosity);
+  the default is the Keck (2012) mixing-length model (k1 = 0.0914, k2 = 0.0216) with the
+  Keck boundary condition, as in Steiner et al. (2026). 'madsen' and 'larsen' use the
+  Madsen boundary condition, 'madsen' being the jDWM default. --k1 and --k2 override the
+  model's coefficients. The deficit does not move the particles (`include_wakes=False`),
+  so it has no effect on the particle path, only on the DWM flow field (and so on the
+  deficit-based wake centre and mean deficit).
+- Added turbulence: by default (--added-turbulence mann) the Dynamiks default
+  SynchronizedAutoScalingIsotropicMannTurbulence; --added-turbulence none switches it off.
+  It changes the DWM flow field (and so the deficit-based wake centre), not the particle
+  path or the mean deficit.
 - Turbulence box: u = U - U0 at each grid point, and the site adds the uniform U0
   back, so the DWM free stream reproduces the LES U exactly, including its mean shear
   and lateral variation. V and W are used as they are (mean veer/upflow included),
@@ -94,12 +100,13 @@ from dynamiks.dwm.particle_motion_models import (CutOffFrqLarsen2008,
 from dynamiks.sites import TurbulenceFieldSite
 from dynamiks.sites.turbulence_fields import TurbulenceField
 from dynamiks.wind_turbines import PyWakeWindTurbines
+from jDWM import BoundaryCondition, EddyViscosityModel
 from py_wake.examples.data.iea22mw import IEA_22MW_280_RWT
 from py_wake.rotor_avg_models import CGIRotorAvg
 
 REPO = Path(__file__).resolve().parents[2]
-TEST_DATA = REPO / "data" / "test_les_data"
-#TEST_DATA = Path("/work3/emlh/IgnacioJoey/flowdata")
+#TEST_DATA = REPO / "data" / "test_les_data"
+TEST_DATA = Path("/work3/emlh/IgnacioJoey/flowdata")
 sys.path.insert(0, str(REPO / "scripts" / "les_data_analysis"))
 from sigma_fix_fit import FIT_YLIM, U_LIM, gaussian, plot_plane  # noqa: E402
 from sigma_meandering import wake_centre  # noqa: E402
@@ -109,6 +116,10 @@ COLOR_LES = "#2a78d6"  # categorical slot 1
 COLOR_DWM = "#eb6834"  # categorical slot 2
 
 TEMPORAL_FILTERS = {"lio2021": CutOffFrqLio2021, "larsen2008": CutOffFrqLarsen2008, "none": None}
+# name: (eddy-viscosity model, boundary condition, name of its ambient coefficient)
+VISCOSITY_MODELS = {"keck": (EddyViscosityModel.keck, BoundaryCondition.keck, "k1"),
+                    "madsen": (EddyViscosityModel.madsen, BoundaryCondition.madsen, "k1"),
+                    "larsen": (EddyViscosityModel.larsen, BoundaryCondition.madsen, "kamb")}
 
 
 def parse_args():
@@ -130,13 +141,19 @@ def parse_args():
                    help="extra time [s] after the start of the record before particles count as valid")
     p.add_argument("--x-speed", choices=[s.name.lower() for s in XSpeed], default="global",
                    help="particle advection speed along x (Dynamiks XSpeed)")
-    p.add_argument("--temporal-filter", default="lio2021",
+    p.add_argument("--temporal-filter", default="larsen2008",
                    help="'lio2021' (U/4D), 'larsen2008' (U/2D), 'none' or a cut-off frequency in Hz")
     p.add_argument("--spatial-filter", choices=["none", "cgi"], default="cgi",
                    help="spatial average of the particle velocity over the wake area (CGIRotorAvg(7))")
     p.add_argument("--fluctuations-only", action="store_true",
                    help="also remove the time-mean of V and W from the inflow")
     p.add_argument("--d-particle", type=float, default=0.2, help="particle spacing [D]")
+    p.add_argument("--viscosity", choices=list(VISCOSITY_MODELS), default="keck",
+                   help="Ainslie eddy-viscosity model (jDWM); 'keck' also uses the Keck boundary "
+                        "condition, the others the Madsen one")
+    p.add_argument("--k1", type=float, default=None,
+                   help="ambient eddy-viscosity coefficient (default: model default; 'larsen' calls it kamb)")
+    p.add_argument("--k2", type=float, default=None, help="wake eddy-viscosity coefficient (default: model default)")
     p.add_argument("--added-turbulence", choices=["none", "mann"], default="mann",
                    help="wake-added turbulence: 'none', or 'mann' for the Dynamiks default "
                         "SynchronizedAutoScalingIsotropicMannTurbulence")
@@ -222,15 +239,28 @@ def particle_motion_model(args, U0, D):
                                spatial_filter=CGIRotorAvg(7) if args.spatial_filter == "cgi" else None)
 
 
+def deficit_generator(viscosity, k1=None, k2=None):
+    """Ainslie deficit generator with the chosen eddy-viscosity model and boundary condition.
+
+    TI=1 is a placeholder: Dynamiks sets the rotor-averaged TI of each particle at run time
+    and keeps the other coefficients.
+    """
+    model, bc, k1_name = VISCOSITY_MODELS[viscosity]
+    kwargs = {name: v for name, v in ((k1_name, k1), ("k2", k2)) if v is not None}
+    return jDWMAinslieGenerator(boundaryConditionModel=bc, viscosity_model=model(TI=1, **kwargs))
+
+
 def run_dwm(site, wt, x_targets, n_steps, dt, motion_model, d_particle, on_step=None,
-            added_turbulence=None):
+            added_turbulence=None, deficit=None):
     """Run the DWM simulation and return particle-path (y, z) [m] at x_targets per step.
 
     on_step(fs, k), if given, is called after every step k (e.g. to sample the flow field).
+    deficit is the particle deficit generator (default: deficit_generator("keck")).
     """
     D = wt.diameter()[0]
     n_particles = int(np.ceil((x_targets.max() + D) / (d_particle * D))) + 1
-    fs = DWMFlowSimulation(site=site, windTurbines=wt, particleDeficitGenerator=jDWMAinslieGenerator(),
+    deficit = deficit if deficit is not None else deficit_generator("keck")
+    fs = DWMFlowSimulation(site=site, windTurbines=wt, particleDeficitGenerator=deficit,
                            dt=dt, particleMotionModel=motion_model, d_particle=d_particle,
                            n_particles=n_particles, addedTurbulenceModel=added_turbulence)
     t_sim = np.zeros(n_steps)
@@ -582,7 +612,7 @@ def save_comparison_gif(plane, dwm_frames, t_les, dt, R, path, fps, dpi, centres
         # Same style as the wake-centre animation in notebooks/wake_centre_analysis.ipynb
         markers = [ax.plot([], [], marker="x", color="red", markersize=12, markeredgewidth=2.5,
                            linestyle="none", label="wake centre")[0] for ax in axes]
-        axes[0].legend(loc="upper right", fontsize=8, framealpha=0.5)
+        #axes[0].legend(loc="upper right", fontsize=8, framealpha=0.5)
 
     def update(i):
         meshes[0].set_array(dwm_frames[i].ravel())
@@ -667,8 +697,12 @@ def main():
 
     site = build_site(uvw, meta, hub_height, args.fluctuations_only)
     added_turbulence = SynchronizedAutoScalingIsotropicMannTurbulence() if args.added_turbulence == "mann" else None
+    deficit_gen = deficit_generator(args.viscosity, args.k1, args.k2)
+    print(f"Deficit: Ainslie, {args.viscosity} eddy viscosity "
+          f"({deficit_gen.viscosity_model.kwargs}), {type(deficit_gen.boundaryConditionModel).__name__} "
+          f"boundary condition; temporal filter {args.temporal_filter}")
     t_sim, yz = run_dwm(site, wt, x_targets, n_steps, dt, motion, args.d_particle, on_step=on_step,
-                        added_turbulence=added_turbulence)
+                        added_turbulence=added_turbulence, deficit=deficit_gen)
 
     # Mask samples interpolated from particles not released during the record (after
     # spin-up); the margin dt_p keeps both neighbouring particles inside the record.
@@ -701,7 +735,10 @@ def main():
                    spatial_filter=args.spatial_filter, fluctuations_only=int(args.fluctuations_only),
                    spin_up_s=args.spin_up, d_particle=args.d_particle,
                    added_turbulence=args.added_turbulence,
-                   deficit="jDWMAinslieGenerator", turbine="IEA_22MW_280_RWT",
+                   deficit="jDWMAinslieGenerator", viscosity=args.viscosity,
+                   viscosity_coefficients=str(deficit_gen.viscosity_model.kwargs),
+                   boundary_condition=type(deficit_gen.boundaryConditionModel).__name__,
+                   turbine="IEA_22MW_280_RWT",
                    centre_method="sigma_meandering.wake_centre on DWM u, U0(z) = mean DWM u without wakes"))
     nc_path = args.out_dir / "dwm_wake_centre.nc"
     out.to_netcdf(nc_path)
