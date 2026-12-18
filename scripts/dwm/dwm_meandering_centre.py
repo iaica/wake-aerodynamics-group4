@@ -107,6 +107,7 @@ from py_wake.rotor_avg_models import CGIRotorAvg
 REPO = Path(__file__).resolve().parents[2]
 #TEST_DATA = REPO / "data" / "test_les_data"
 TEST_DATA = Path("/work3/emlh/IgnacioJoey/flowdata")
+sys.path.insert(0, str(REPO))  # for the scripts.* imports inside sigma_moving_fit
 sys.path.insert(0, str(REPO / "scripts" / "les_data_analysis"))
 from sigma_fix_fit import FIT_YLIM, U_LIM, gaussian, plot_plane  # noqa: E402
 from sigma_meandering import wake_centre  # noqa: E402

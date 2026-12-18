@@ -5,16 +5,21 @@ and a DWM plane (<dwm-dir>/dwm_Flowpos_<xx>D.nc, from scripts/dwm/dwm_meandering
 exist, the y-z time series is turned into a HAWC2 turbulence box with Taylor's frozen
 turbulence hypothesis (time -> x = U0 * t), written with hipersim's
 TurbulenceField.to_hawc2. A free-stream reference box is made from <les-dir>/Flowpos_n2D.nc.
+Where a reconstructed plane <rec-dir>/rec_Flowpos_<xx>D.nc (from
+scripts/dwm/les_reconstruction.py) exists, a reconstructed-flow box is made as well
+(optional: it does not change which distances are used; --no-rec skips it).
 Each box gets an htc file rendered from templates/template_iea_22mw.htc.j2 with the wind
 block from templates/wind_section/waked_wind.j2.
 
-Cases: les_<xx>D, dwm_<xx>D for each distance, and free_n2D.
+Cases: les_<xx>D, dwm_<xx>D and (if available) rec_<xx>D for each distance, and free_n2D.
 
 Time window
 -----------
 All boxes cover the same LES times: the LES time steps that lie in every LES file, every
-DWM file (within dt/2 of a DWM sample) and the free-stream file, optionally limited by
---t-start / --t-end. The LES and free-stream planes are used as they are. Each DWM frame
+reconstructed file, every DWM file (within dt/2 of a DWM sample) and the free-stream file,
+optionally limited by --t-start / --t-end. The LES, reconstructed and free-stream planes
+are used as they are (the reconstructed planes are already in LES time, their background
+shifted by the travel time as in DWM). Each DWM frame
 is the DWM sample nearest in time to the LES time (DWM times are LES times + a sub-step
 offset, ~0.6 s; the actual offset is printed and stored in cases.json). The free-stream
 plane is not shifted by the travel time.
@@ -26,8 +31,9 @@ Box content
 -----------
 u = U - U0, v = V, w = W, and the htc sets wsp = U0 with a uniform profile, so HAWC2
 sees the plane's U (mean shear, wake deficit and meandering included). dx = U0 dt;
-dy, dz are the plane's grid spacings. The LES and DWM boxes use the DWM grid (the LES
-wake grid cut to the free-stream plane extent); the free-stream box keeps its own grid.
+dy, dz are the plane's grid spacings. The LES, DWM and reconstructed boxes use the DWM
+grid (the LES wake grid cut to the free-stream plane extent); the free-stream box keeps
+its own grid.
 Optional --y-lim / --z-lim crop all boxes. Box plane 0 is the first time step (reaches
 the rotor first); the box is centred on the plane's y-z centre through center_pos0. The y
 index is reversed so that the plane's +y lands on HAWC2 global +x (see write_box).
@@ -40,7 +46,8 @@ Run HAWC2 from --out-dir, e.g.  hawc2mb htc/les_05D.htc
 
 Usage:
     python scripts/hawc2/make_hawc2_boxes.py --les-dir /work3/emlh/IgnacioJoey/flowdata \
-        --dwm-dir plots/dwm_meandering_centre --out-dir /work3/<user>/hawc2_runs
+        --dwm-dir plots/dwm_meandering_centre --rec-dir plots/les_reconstruction \
+        --out-dir /work3/<user>/hawc2_runs
 
 Run `python scripts/hawc2/make_hawc2_boxes.py --help` for all options.
 """
@@ -68,6 +75,9 @@ def parse_args(argv=None):
                    help="folder with the LES planes Flowpos_<xx>D.nc and Flowpos_n2D.nc")
     p.add_argument("--dwm-dir", type=Path, default=REPO / "plots" / "dwm_meandering_centre",
                    help="folder with the DWM planes dwm_Flowpos_<xx>D.nc")
+    p.add_argument("--rec-dir", type=Path, default=REPO / "plots" / "les_reconstruction",
+                   help="folder with the reconstructed planes rec_Flowpos_<xx>D.nc")
+    p.add_argument("--no-rec", action="store_true", help="skip the reconstructed-flow cases")
     p.add_argument("--free-name", default="Flowpos_n2D.nc", help="free-stream plane file in --les-dir")
     p.add_argument("--x-d", type=int, nargs="+", default=None,
                    help="distances [D] (default: every distance with both an LES and a DWM file)")
@@ -214,17 +224,22 @@ def main(argv=None):
     les = {xd: xr.open_dataset(args.les_dir / f"Flowpos_{xd:02d}D.nc") for xd in x_d}
     dwm = {xd: xr.open_dataset(args.dwm_dir / f"dwm_Flowpos_{xd:02d}D.nc") for xd in x_d}
     free = None if args.no_free else xr.open_dataset(args.les_dir / args.free_name)
+    rec = {} if args.no_rec else {xd: xr.open_dataset(p) for xd in x_d
+                                  if (p := args.rec_dir / f"rec_Flowpos_{xd:02d}D.nc").exists()}
+    missing = [xd for xd in x_d if xd not in rec]
+    if not args.no_rec and missing:
+        print(f"No reconstructed plane in {args.rec_dir} for {missing} D: no rec case there")
 
     ref = les[x_d[0]]
     U0, zHub, R = float(ref.U0.item()), float(ref.zHub.item()), float(ref.R.item())
-    for ds in [*les.values(), *dwm.values()] + ([free] if free is not None else []):
+    for ds in [*les.values(), *dwm.values(), *rec.values()] + ([free] if free is not None else []):
         if not (np.isclose(ds.U0.item(), U0) and np.isclose(ds.zHub.item(), zHub)):
             raise ValueError("U0 or zHub differ between the input files")
 
-    t, dt = common_window(list(les.values()) + ([free] if free is not None else []), list(dwm.values()),
-                          args.t_start, args.t_end)
+    t, dt = common_window(list(les.values()) + list(rec.values()) + ([free] if free is not None else []),
+                          list(dwm.values()), args.t_start, args.t_end)
     if len(t) < 2:
-        raise SystemExit("The LES and DWM files have no common time window")
+        raise SystemExit("The LES, DWM and reconstructed files have no common time window")
     time_stop = (len(t) - 1) * dt
     if time_stop <= args.transient:
         raise SystemExit(f"Common window ({t[0]:g}-{t[-1]:g} s, {time_stop:g} s) is not longer than the "
@@ -239,18 +254,26 @@ def main(argv=None):
     for xd in x_d:
         # LES and DWM on the DWM grid (the LES wake grid cut to the free-stream extent)
         y_ref, z_ref = dwm[xd].y.values, dwm[xd].z.values
-        for kind, ds, nearest in [("les", les[xd], False), ("dwm", dwm[xd], True)]:
+        kinds = [("les", les[xd], False), ("dwm", dwm[xd], True)]
+        if xd in rec:
+            kinds.append(("rec", rec[xd], False))
+        for kind, ds, nearest in kinds:
             cases[f"{kind}_{xd:02d}D"] = dict(ds=crop(ds, y_ref, z_ref, args.y_lim, args.z_lim), nearest=nearest,
                                              source=str(ds.encoding.get("source", "")), x_D=xd)
     if free is not None:
         cases["free_n2D"] = dict(ds=crop(free, free.y.values, free.z.values, args.y_lim, args.z_lim),
                                  nearest=False, source=str(free.encoding.get("source", "")), x_D=-2)
 
-    # Same grid for the LES and DWM box at each distance
+    # Same grid for the LES, DWM and reconstructed box at each distance
     for xd in x_d:
-        a, b = cases[f"les_{xd:02d}D"]["ds"], cases[f"dwm_{xd:02d}D"]["ds"]
-        if not (np.allclose(a.y, b.y, atol=1e-3) and np.allclose(a.z, b.z, atol=1e-3)):
-            raise ValueError(f"LES and DWM grids differ at {xd}D")
+        b = cases[f"dwm_{xd:02d}D"]["ds"]
+        for kind in ("les", "rec"):
+            if f"{kind}_{xd:02d}D" not in cases:
+                continue
+            a = cases[f"{kind}_{xd:02d}D"]["ds"]
+            if not (a.y.size == b.y.size and a.z.size == b.z.size
+                    and np.allclose(a.y, b.y, atol=1e-3) and np.allclose(a.z, b.z, atol=1e-3)):
+                raise ValueError(f"{kind.upper()} and DWM grids differ at {xd}D")
 
     summary = dict(t_window_start=float(t[0]), t_window_end=float(t[-1]), dt=dt, n_steps=len(t),
                    time_stop=time_stop, transient=args.transient, U0=U0, zHub=zHub, R=R,

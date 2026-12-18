@@ -1,7 +1,8 @@
-"""Loads, DELs, spectra and mean operating values from the HAWC2 LES/DWM/free-stream runs.
+"""Loads, DELs, spectra and mean operating values from the HAWC2 LES/DWM/reconstructed/free-stream runs.
 
 Reads the HAWC2 binary results in <run-dir>/res (cases from make_hawc2_boxes.py:
-les_<xx>D, dwm_<xx>D, free_n2D) with wetb.hawc2.Hawc2io.ReadHawc2 and, for each case:
+les_<xx>D, dwm_<xx>D, rec_<xx>D (reconstructed LES flow, if present), free_n2D) with
+wetb.hawc2.Hawc2io.ReadHawc2 and, for each case:
 
 - tower bottom fore-aft moment (tower base Mx, tower coordinates) and blade root flapwise
   moments (blade 1-3 root Mx, blade coordinates)
@@ -15,10 +16,14 @@ les_<xx>D, dwm_<xx>D, free_n2D) with wetb.hawc2.Hawc2io.ReadHawc2 and, for each 
 
 Outputs (in --out-dir)
 ----------------------
-- timeseries_<signal>_<xx>D.png : LES and DWM at that distance, free stream in grey, versus
-  LES time (t_LES = t_window_start + t_HAWC2 from <run-dir>/cases.json); --t-zoom limits it
+- timeseries_<signal>_<xx>D.png : LES, DWM and reconstructed at that distance, free stream
+  in grey, versus LES time (t_LES = t_window_start + t_HAWC2 from <run-dir>/cases.json);
+  --t-zoom limits it
 - psd_<signal>_<xx>D.png : Welch PSD (Hann, 2^14 samples), log-log, 1P/3P/6P marked
-- summary.csv : one row per case (also printed)
+- bars_relative_to_les.png : difference from the LES at the same distance in % for the DWM
+  and reconstructed cases: tower and blade DEL (whole record) and mean electrical power
+- summary.csv : one row per case (also printed); the dwm and rec rows also hold their DELs
+  divided by the LES DELs at the same distance (columns ..._ratio_LES)
 
 Usage:
     python scripts/hawc2/analyse_hawc2_loads.py
@@ -41,6 +46,7 @@ REPO = HAWC2_DIR.parents[1]
 
 COLOR_LES = "#2a78d6"  # same as scripts/dwm/dwm_meandering_centre.py
 COLOR_DWM = "#eb6834"
+COLOR_REC = "#2ca02c"
 COLOR_FREE = "#8c8c8c"
 
 # 0-based channel indices in the result files (channel number - 1, see the .sel files)
@@ -48,6 +54,11 @@ CH = dict(rpm=2, wsp_hub=13, power_aero=26, wsp_rotor=29, tower_fa=30, flap1=39,
 SIGNALS = {  # name: (channels, Woehler exponent, label)
     "tower_fa": ([CH["tower_fa"]], 4, "Tower bottom fore-aft moment"),
     "blade_flap": ([CH["flap1"], CH["flap2"], CH["flap3"]], 10, "Blade root flapwise moment"),
+}
+BAR_PANELS = {  # summary column: panel title of the bars relative to the LES
+    "DEL_tower_fa_m4_MNm": "Tower bottom fore-aft DEL (m = 4)",
+    "DEL_blade_flap_m10_MNm": "Blade root flapwise DEL (m = 10)",
+    "P_el_mean_kW": "Mean electrical power",
 }
 SEGMENT_S = 600.0
 NPERSEG = 2 ** 14
@@ -113,7 +124,22 @@ def case_style(case):
         return "LES", COLOR_LES, 1.0
     if case.startswith("dwm"):
         return "DWM", COLOR_DWM, 1.0
+    if case.startswith("rec"):
+        return "Reconstructed", COLOR_REC, 1.0
     return "Free stream", COLOR_FREE, 0.8
+
+
+def add_les_ratios(summary):
+    """DEL columns of the dwm/rec rows divided by the LES row at the same distance."""
+    del_cols = [c for c in summary.columns if c.startswith("DEL_") and not c.endswith("_seg_std_MNm")]
+    for col in del_cols:
+        ratio = pd.Series(np.nan, index=summary.index)
+        for case in summary.index:
+            m = re.fullmatch(r"(dwm|rec)_(\d+D)", case)
+            if m and f"les_{m.group(2)}" in summary.index:
+                ratio[case] = summary.at[case, col] / summary.at[f"les_{m.group(2)}", col]
+        summary[col.replace("_MNm", "_ratio_LES")] = ratio
+    return summary
 
 
 def plot_timeseries(cases, data, signal, x_d, t0, t_zoom):
@@ -160,6 +186,42 @@ def plot_psd(cases, data, signal, x_d, rows):
     return fig
 
 
+def plot_bars_relative_to_les(summary, distances):
+    """Difference from the LES at the same distance [%], one panel per quantity.
+
+    Distances without an LES case are left out; returns None if there is nothing to plot.
+    """
+    distances = [x_d for x_d in distances if f"les_{x_d:02d}D" in summary.index]
+    kinds = [k for k in ("dwm", "rec") if any(f"{k}_{x_d:02d}D" in summary.index for x_d in distances)]
+    if not kinds:
+        return None
+    width = 0.8 / max(len(kinds), 2)
+    fig, axes = plt.subplots(1, len(BAR_PANELS), figsize=(11, 4.2), sharey=True)
+    for ax, (col, title) in zip(axes, BAR_PANELS.items()):
+        for i, kind in enumerate(kinds):
+            name, color, _ = case_style(kind)
+            pos = [j for j, x_d in enumerate(distances) if f"{kind}_{x_d:02d}D" in summary.index]
+            diff = [100 * (summary.at[f"{kind}_{distances[j]:02d}D", col]
+                           / summary.at[f"les_{distances[j]:02d}D", col] - 1) for j in pos]
+            bars = ax.bar(np.array(pos) + (i - (len(kinds) - 1) / 2) * width, diff, width, color=color,
+                          edgecolor="white", linewidth=1.5, label=name, zorder=2)
+            ax.bar_label(bars, labels=[f"{v:+.1f}%" for v in diff], padding=3, fontsize=9)
+        ax.axhline(0, color="black", lw=1, zorder=3)
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks(range(len(distances)), [f"{x_d}D" for x_d in distances])
+        ax.set_xlim(-0.6, len(distances) - 0.4)
+        ax.set_xlabel("Turbine position")
+        ax.grid(axis="y", alpha=0.3, zorder=0)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].margins(y=0.12)  # room for the value labels (shared y axis)
+    axes[0].set_ylabel("Difference from LES [%]")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=len(kinds), fontsize=9, frameon=False)
+    fig.suptitle("Loads and power relative to the LES (LES = 0%)", fontsize=12)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    return fig
+
+
 def main():
     args = parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -176,15 +238,15 @@ def main():
         data[case] = load_case(res_dir, case)
         rows[case] = analyse(case, *data[case])
 
-    summary = pd.DataFrame(rows.values()).set_index("case")
+    summary = add_les_ratios(pd.DataFrame(rows.values()).set_index("case"))
     summary.to_csv(args.out_dir / "summary.csv", float_format="%.6g")
     with pd.option_context("display.width", 200, "display.max_columns", None, "display.float_format", "{:.4g}".format):
         print(summary.T)
 
-    distances = sorted({int(m.group(1)) for c in cases if (m := re.fullmatch(r"(?:les|dwm)_(\d+)D", c))})
+    distances = sorted({int(m.group(1)) for c in cases if (m := re.fullmatch(r"(?:les|dwm|rec)_(\d+)D", c))})
     free = [c for c in cases if c.startswith("free")]
     for x_d in distances:
-        group = [c for c in (f"les_{x_d:02d}D", f"dwm_{x_d:02d}D") if c in data] + free
+        group = [c for c in (f"les_{x_d:02d}D", f"dwm_{x_d:02d}D", f"rec_{x_d:02d}D") if c in data] + free
         group = free + [c for c in group if c not in free]  # free stream drawn first (behind)
         for signal in SIGNALS:
             for kind, fig in [("timeseries", plot_timeseries(group, data, signal, x_d, t0, args.t_zoom)),
@@ -193,6 +255,13 @@ def main():
                 fig.savefig(path, dpi=args.dpi)
                 plt.close(fig)
                 print(f"Saved {path}")
+
+    fig = plot_bars_relative_to_les(summary, distances)
+    if fig is not None:
+        path = args.out_dir / "bars_relative_to_les.png"
+        fig.savefig(path, dpi=args.dpi)
+        plt.close(fig)
+        print(f"Saved {path}")
 
 
 if __name__ == "__main__":

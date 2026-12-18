@@ -1,83 +1,247 @@
-import numpy as np
-import xarray as xr
+"""DWM-style reconstruction of the LES wake planes, written in the LES/DWM plane layout.
+
+For every downstream distance x_D the LES wake plane (<les-dir>/Flowpos_<xx>D.nc) is
+rebuilt from the free-stream plane (--free, default <les-dir>/Flowpos_n2D.nc) as
+
+    U_rec(t, y, z) = U_bg(t, y, z) - deficit(y - yc(t), z - zc(t))
+                     + sigma_add_u(y - yc(t), z - zc(t)) * u_Mann(t, y, z)
+    V_rec = V_bg,  W_rec = W_bg
+
+- Background (U_bg, V_bg, W_bg): the free-stream plane shifted by the plane-to-plane
+  travel time, U_bg(t) = U_free(t - tau) with tau = (x_plane - x_free) / U0 rounded to a
+  whole number of time steps (nearest frame). This matches the DWM time alignment in
+  dwm_meandering_centre.py, where the ambient flow at x at LES time t is the inflow plane
+  at t - (x - x_free) / U0. --time-shift overrides tau.
+- Wake centre (yc, zc): from the LES wake plane at t (sigma_meandering.wake_centre via
+  sigma_moving_fit.wake_centres). Frames where it is not found are filled by linear
+  interpolation in time (flag `centre_filled`).
+- Deficit and sigma_add_u: moving-frame statistics over the output window,
+  deficit = mean(U_bg) - mean(U_wake), sigma_add_u = sqrt(sigma_wake^2 - sigma_bg^2),
+  both tapered to zero between 2R and 3R from the wake centre.
+- u_Mann: isotropic (Gamma = 0) Mann box, L = D/16 (the Dynamiks default), unit variance,
+  on the LES y-z grid; Taylor with the moving-frame mean speed inside r < R (U_c), one box
+  cell per time step. One box over the whole record (no periodic repetition), same seed
+  at every distance.
+
+The grid is the LES wake grid cut to the free-stream extent (sigma_fix_fit.load_aligned),
+the same grid as the DWM planes.
+
+Output (in --out-dir)
+---------------------
+- rec_Flowpos_<xx>D.nc : U, V, W (t, z, y, x) in LES time with U0, TI0, R, Prated, zHub as
+  length-1 coordinates (as the LES files), plus yc, zc, centre_filled (t) and the
+  moving-frame deficit and sigma_add_u (z_rel, y_rel). Read by scripts/hawc2/make_hawc2_boxes.py.
+- rec_U_yz_<xx>D_animation.gif with --gif
+
+Usage:
+    python scripts/dwm/les_reconstruction.py --les-dir /work3/emlh/IgnacioJoey/flowdata
+    python scripts/dwm/les_reconstruction.py --x-d 5 --time-shift 10 --gif   # 60 s test files
+
+Run `python scripts/dwm/les_reconstruction.py --help` for all options.
+"""
+import argparse
+import re
 import sys
 from pathlib import Path
-import matplotlib.pyplot as plt
-from matplotlib.animation import FuncAnimation, PillowWriter
-from matplotlib.patches import Circle
+
+import numpy as np
+import xarray as xr
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from hipersim import MannTurbulenceField
+from hipersim import MannTurbulenceField  # noqa: E402
 
+from scripts.les_data_analysis.sigma_fix_fit import load_aligned  # noqa: E402
+from scripts.les_data_analysis.sigma_moving_fit import (  # noqa: E402
+    common_grid, moving_frame_mean, moving_frame_std, wake_centres)
+from scripts.les_data_analysis.wake_added_turbulence import added_sigma  # noqa: E402
 
-from scripts.les_data_analysis.sigma_meandering import wake_centre
-from scripts.les_data_analysis.sigma_moving_fit import moving_frame_mean, common_grid, wake_centres, load_frames, moving_frame_std
-from scripts.les_data_analysis.sigma_fix_fit import load_aligned
-from scripts.les_data_analysis.wake_added_turbulence import added_sigma
-
-# root directory of the project
-HERE = Path(__file__).resolve().parent     # .../wake-aerodynamics-group4/scripts/les_data_analysis
+HERE = Path(__file__).resolve().parent     # .../wake-aerodynamics-group4/scripts/dwm
 ROOT = HERE.parents[1]                     # .../wake-aerodynamics-group4
+TEST_DATA = ROOT / "data" / "test_les_data"
 
-COMPONENTS = {"u": "U", "v": "V", "w": "W"}  # component label -> variable in the files
+TAPER = (2.0, 3.0)        # taper radii [R]: weight 1 inside r1, cosine to 0 at r2
+L_OVER_D = 1 / 16         # Mann length scale [D], the Dynamiks default
 
-# Fixed colormap ranges, shared by all components, frames and downstream distances
-SIGMA_LIM = (0.0, 2.0)       # sigma_free and sigma_wake [m/s]
-SIGMA_ADD_LIM = (0.0, 2.0)   # sigma_add [m/s]
 
-def load_les_data(full_set=False, dist="05"):
-    """Load the LES data and return the wake plane and upstream plane as xarray datasets.
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--les-dir", type=Path, default=TEST_DATA,
+                   help="folder with the LES wake planes Flowpos_<xx>D.nc")
+    p.add_argument("--free", type=Path, default=None,
+                   help="free-stream plane (default: <les-dir>/Flowpos_n2D.nc)")
+    p.add_argument("--x-d", type=int, nargs="+", default=None,
+                   help="distances [D] (default: every Flowpos_<xx>D.nc in --les-dir)")
+    p.add_argument("--t-start", type=float, default=None, help="earliest LES time of the output [s]")
+    p.add_argument("--t-end", type=float, default=None, help="latest LES time of the output [s]")
+    p.add_argument("--time-shift", type=float, default=None,
+                   help="background time shift tau [s], U_bg(t) = U_free(t - tau) "
+                        "(default: (x_plane - x_free) / U0, rounded to the time step)")
+    p.add_argument("--seed", type=int, default=1, help="Mann box seed (same at every distance)")
+    p.add_argument("--out-dir", type=Path, default=ROOT / "plots" / "les_reconstruction",
+                   help="output folder")
+    p.add_argument("--gif", action="store_true", help="also write an animation of U_rec")
+    p.add_argument("--fps", type=int, default=10, help="GIF frame rate")
+    p.add_argument("--show", action="store_true", help="show the animation interactively")
+    return p.parse_args(argv)
 
-    full_set=True  -> full record on the DTU cluster (/work3), only works there
-    full_set=False -> short test files in <repo>/data/test_les_data
-    dist           -> downstream distance without the 'D', e.g. "05" or "10"
+
+def find_distances(les_dir):
+    """Distances [D] with an LES wake plane Flowpos_<xx>D.nc (n2D is not matched)."""
+    return sorted(int(m.group(1)) for f in les_dir.glob("Flowpos_*D.nc")
+                  if (m := re.fullmatch(r"Flowpos_(\d+)D\.nc", f.name)))
+
+
+# --------------------------------------------------------------------------- input
+def load_shifted(wake_path, free_path, t_start, t_end, time_shift):
+    """Wake U, V, W at LES time t and the background at t - tau, on the aligned grid.
+
+    Returns wake, bg (dicts of (t, z, y) DataArrays with the same t), tau and the
+    wake dataset (for the metadata).
     """
-
-    if full_set:
-        DATA = Path("/work3/emlh/IgnacioJoey/flowdata")
+    ds_wake, ds_free = xr.open_dataset(wake_path), xr.open_dataset(free_path)
+    t = ds_wake.t.values
+    dt = float(np.diff(t).mean())
+    U0 = float(ds_wake.U0.item())
+    if time_shift is None:
+        tau = (float(ds_wake.x.item()) - float(ds_free.x.item())) / U0
+        tau = round(tau / dt) * dt  # nearest frame
     else:
-        DATA = ROOT / "data" / "test_les_data"
+        tau = float(time_shift)
 
-    # Extract datasets from the LES data files 
-    ds_les = xr.open_dataset(DATA / f"Flowpos_{dist}D.nc")     # downstream plane data
-    ds_les_up = xr.open_dataset(DATA / f"Flowpos_n2D.nc")      # upstream plane data
-    # print(ds_les_up)
+    if t_start is not None:
+        t = t[t >= t_start - 1e-9]
+    if t_end is not None:
+        t = t[t <= t_end + 1e-9]
+    # keep the times whose shifted background frame exists
+    t = t[np.isin(np.round((t - tau) / dt), np.round(ds_free.t.values / dt))]
+    if len(t) < 2:
+        raise SystemExit(f"{wake_path.name}: no LES time with a free-stream frame {tau:g} s earlier "
+                         f"(free stream {ds_free.t.values[0]:g}-{ds_free.t.values[-1]:g} s)")
 
-    return ds_les, ds_les_up
+    t_free = ds_free.t.values[np.searchsorted(np.round(ds_free.t.values / dt), np.round((t - tau) / dt))]
+    sel_wake = ds_wake.sel(t=t)
+    sel_free = ds_free.sel(t=t_free).assign_coords(t=t)  # relabel to the wake time
+    ds_w, ds_f = load_aligned(sel_wake, sel_free, parse=False)
 
-def create_grid(ds_les, ds_les_up):
-    """Create a grid for the LES data and return it as an xarray dataset.
+    def frames(ds, var):
+        return ds[var].squeeze("x", drop=True).transpose("t", "z", "y").load()
 
-    ds_les    -> downstream plane dataset
-    ds_les_up -> upstream plane dataset
+    wake = {v: frames(ds_w, v) for v in "UVW"}
+    bg = {v: frames(ds_f, v) for v in "UVW"}
+    return wake, bg, tau, ds_wake
+
+
+def filled_centres(U, U_bg, R):
+    """Wake centres [m] per frame; frames without a centre are filled linearly in time."""
+    c = wake_centres(U, U_bg, R) * R
+    ok = np.all(np.isfinite(c), axis=1)
+    if not ok.any():
+        raise SystemExit("No wake centre found in any frame")
+    t = U.t.values
+    yc = np.interp(t, t[ok], c[ok, 0])
+    zc = np.interp(t, t[ok], c[ok, 1])
+    return yc, zc, ~ok
+
+
+# --------------------------------------------------------------------------- reconstruction
+def taper(field, r1, r2):
+    """Weight 1 for r < r1, cosine down to 0 between r1 and r2, 0 beyond r2; NaN -> 0."""
+    r = np.sqrt(field.y**2 + field.z**2)
+    w = xr.where(r < r1, 1.0,
+                 xr.where(r > r2, 0.0, 0.5 * (1 + np.cos(np.pi * (r - r1) / (r2 - r1)))))
+    return (field * w).fillna(0.0)
+
+
+def place_on_centre(field, like, yc, zc):
+    """Evaluate a moving-frame field (z', y') at (y - yc(t), z - zc(t)) on the grid of `like` (t, z, y).
+
+    Offsets outside the moving-frame domain are clipped to its edge, where the tapered
+    fields are zero.
     """
+    t = like.t
+    yc = xr.DataArray(yc, dims="t", coords={"t": t})
+    zc = xr.DataArray(zc, dims="t", coords={"t": t})
+    f = field.rename({"y": "yp", "z": "zp"})
+    yp = (like.y - yc).clip(float(f.yp.min()), float(f.yp.max()))
+    zp = (like.z - zc).clip(float(f.zp.min()), float(f.zp.max()))
+    out = f.interp(yp=yp, zp=zp).drop_vars(["yp", "zp"], errors="ignore")
+    return out.transpose("t", "z", "y")
 
-    # Extract the grid coordinates from the LES datasets
-    x = ds_les["x"].values
-    y = ds_les["y"].values
-    z = ds_les["z"].values
 
-    # Create a meshgrid for the grid coordinates
-    X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
+def unit_mann_u(t, y, z, U_c, L, seed):
+    """u of an isotropic Mann box (Gamma = 0) on the LES y-z grid, unit variance, dims (t, z, y).
 
-    # Create an xarray dataset for the grid
-    ds_grid = xr.Dataset(
-        {
-            "x": (["x", "y", "z"], X),
-            "y": (["x", "y", "z"], Y),
-            "z": (["x", "y", "z"], Z),
-        }
-    )
-
-    return ds_grid
-
-def animate_field(U, yc, zc, R, dist, interval=100):
-    """Animate a DataArray U(t, z, y) with the rotor outline at (0, 0) and the wake centre.
-
-    U       -> DataArray with dims (t, z, y)
-    yc, zc  -> wake centre per time step [m], same length as U.t
-    R       -> rotor radius [m]
+    Taylor: one box cell in x per time step, dx = U_c * dt. nx is the next power of 2
+    >= the number of frames, so the box covers the record without repeating.
     """
+    dt = float(np.diff(t).mean())
+    dy, dz = float(np.diff(y).mean()), float(np.diff(z).mean())
+    nx = int(2 ** np.ceil(np.log2(t.size)))
+    mtf = MannTurbulenceField.generate(alphaepsilon=1, L=L, Gamma=0,
+                                       Nxyz=(nx, y.size, z.size),
+                                       dxyz=(U_c * dt, dy, dz), seed=seed)
+    u = mtf.uvw[0]                                   # [x, y, z]
+    u = u / u.std()                                  # unit variance over the whole box
+    return xr.DataArray(u[:t.size], dims=("t", "y", "z"),
+                        coords={"t": t, "y": y, "z": z}).transpose("t", "z", "y")
+
+
+def reconstruct(wake, bg, R, seed):
+    """Reconstructed U, V, W (t, z, y) and the diagnostics of one plane."""
+    U, U_bg = wake["U"], bg["U"]
+    yc, zc, filled = filled_centres(U, U_bg, R)
+    y_new, z_new = common_grid(U.y.values, U.z.values, yc, zc)
+    r1, r2 = TAPER[0] * R, TAPER[1] * R
+
+    # moving-frame deficit and wake-added u std
+    mean_wake = moving_frame_mean(U, yc, zc, y_new, z_new)
+    mean_bg = moving_frame_mean(U_bg, yc, zc, y_new, z_new)
+    deficit = taper(mean_bg - mean_wake, r1, r2).rename("deficit")
+    sigma_add_u = taper(added_sigma(moving_frame_std(U, yc, zc, y_new, z_new),
+                                    moving_frame_std(U_bg, yc, zc, y_new, z_new)), r1, r2).rename("sigma_add_u")
+
+    # wake advection speed for Taylor
+    r = np.sqrt(mean_wake.y**2 + mean_wake.z**2)
+    U_c = float(mean_wake.where(r < R).mean())
+
+    u_box = unit_mann_u(U.t.values, U.y.values, U.z.values, U_c=U_c, L=L_OVER_D * 2 * R, seed=seed)
+    env_u = place_on_centre(sigma_add_u, U_bg, yc, zc)
+    U_mean = U_bg - place_on_centre(deficit, U_bg, yc, zc)
+    U_mean, env_u, u_box = xr.align(U_mean, env_u, u_box, join="exact")  # raises if the grids differ
+
+    rec = {"U": U_mean + env_u * u_box, "V": bg["V"], "W": bg["W"]}
+    diag = dict(yc=yc, zc=zc, filled=filled, deficit=deficit, sigma_add_u=sigma_add_u, U_c=U_c)
+    return rec, diag
+
+
+def to_dataset(rec, diag, ds_wake, tau, seed, free_path):
+    """Reconstructed plane in the layout of the LES Flowpos_<xx>D.nc files."""
+    R = float(ds_wake.R.item())
+    t, z, y = rec["U"].t.values, rec["U"].z.values, rec["U"].y.values
+    coords = {"t": t, "z": z, "y": y, "x": [float(ds_wake.x.item())]}
+    coords.update({k: [float(ds_wake[k].item())] for k in ("U0", "TI0", "R", "Prated", "zHub")})
+    dims = ("t", "z", "y", "x")
+    data = {c: (dims, rec[c].transpose("t", "z", "y").values[..., None].astype(np.float32)) for c in "UVW"}
+    data.update(yc=("t", diag["yc"]), zc=("t", diag["zc"]), centre_filled=("t", diag["filled"].astype(np.int8)))
+    for name in ("deficit", "sigma_add_u"):
+        f = diag[name].rename({"y": "y_rel", "z": "z_rel"}).transpose("z_rel", "y_rel")
+        data[name] = (("z_rel", "y_rel"), f.values)
+    coords.update(y_rel=diag["deficit"].y.values, z_rel=diag["deficit"].z.values)
+    attrs = dict(source="LES reconstruction (les_reconstruction.py): free stream shifted by tau, "
+                        "moving-frame deficit and sigma_add_u * isotropic Mann u on the LES wake centre",
+                 wake_file=str(ds_wake.encoding.get("source", "")), free_file=str(free_path),
+                 time_shift_s=tau, mann_L_m=L_OVER_D * 2 * R, mann_Gamma=0.0, mann_seed=seed,
+                 U_c=diag["U_c"], taper_r1_R=TAPER[0], taper_r2_R=TAPER[1],
+                 n_centres_filled=int(diag["filled"].sum()),
+                 components="U: deficit + added turbulence; V, W: shifted free stream")
+    return xr.Dataset(data, coords=coords, attrs=attrs)
+
+
+# --------------------------------------------------------------------------- animation
+def animate_field(U, yc, zc, R, x_d, interval=100):
+    """Animate U(t, z, y) with the rotor outline at (0, 0) and the wake centre."""
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation
     from matplotlib.patches import Circle
@@ -91,188 +255,55 @@ def animate_field(U, yc, zc, R, dist, interval=100):
     ax.set_xlabel("y [m]")
     ax.set_ylabel("z [m]")
     ax.set_aspect("equal")
-
-    # fixed rotor outline
-    ax.add_patch(Circle((0.0, 0.0), R, fill=False, edgecolor="white",
-                        linestyle="--", linewidth=1.5))
-
-    # red cross at the wake centre
+    ax.add_patch(Circle((0.0, 0.0), R, fill=False, edgecolor="white", linestyle="--", linewidth=1.5))
     (cross,) = ax.plot(yc[0], zc[0], "rx", markersize=10, markeredgewidth=2)
 
     def update(i):
         im.set_array(U.isel(t=i).values)
         cross.set_data([yc[i]], [zc[i]])
-        ax.set_title(f"Reconstruced U at x = {dist}D, t = {U.t.values[i]:.1f} s")
+        ax.set_title(f"Reconstructed U at x = {x_d}D, t = {U.t.values[i]:.1f} s")
         return [im, cross]
 
-    ani = FuncAnimation(fig, update, frames=U.sizes["t"], interval=interval)
-
-    return ani
-
-def reconstruct_wake(deficit, U_free, yc, zc):
-    """Place the moving-frame mean deficit on the meandering wake centre.
-
-    deficit -> DataArray (z, y) on the relative grid (z_new, y_new) [m, relative to the wake centre]
-    U_free  -> DataArray (t, z, y) or (z,) : background flow on the LES grid
-    yc, zc  -> wake centre per time step [m], same length as U_free.t
-    """
-    t = U_free.t 
-    yc = xr.DataArray(yc, dims="t", coords={"t": t})
-    zc = xr.DataArray(zc, dims="t", coords={"t": t})
-
-    # rename the relative axes so they can't be confused with the fixed LES axes
-    d = deficit.rename({"y": "yp", "z": "zp"})
-
-    # relative position of each LES point with respect to the wake centre, per time step
-    yp = (U_free.y - yc).clip(float(d.yp.min()), float(d.yp.max()))
-    zp = (U_free.z - zc).clip(float(d.zp.min()), float(d.zp.max()))
-
-    # evaluate the deficit there; outside the MFoR domain there is no deficit
-    du = d.interp(yp=yp, zp=zp, kwargs={"fill_value": 0.0})   # dims (t, y, z)
-    du = du.drop_vars(["yp", "zp"], errors="ignore")
-
-    return (U_free - du).transpose("t", "z", "y").rename("U_rec")
-
-def taper_deficit(deficit, r1, r2):
-    """Weight 1 for r < r1, cosine down to 0 between r1 and r2, 0 beyond r2."""
-    r = np.sqrt(deficit.y**2 + deficit.z**2)
-    w = xr.where(r < r1, 1.0,
-         xr.where(r > r2, 0.0, 0.5 * (1 + np.cos(np.pi * (r - r1) / (r2 - r1)))))
-    return (deficit * w).fillna(0.0)
-
-from hipersim import MannTurbulenceField
-
-def generate_unit_box(t, y, z, U_c, L, seed=1):
-    """Isotropic Mann box (Gamma = 0) on the LES y-z grid, unit variance per component.
-
-    Taylor: one box cell in x per time step, dx = U_c * dt.
-    Returns {"u", "v", "w"}: DataArrays with dims (t, z, y) and the LES coordinates.
-    """
-    dt = float(np.diff(t).mean())
-    dy, dz = float(np.diff(y).mean()), float(np.diff(z).mean())
-    nx = int(2 ** np.ceil(np.log2(t.size)))          # power of 2 for the FFT, >= number of frames
-
-    mtf = MannTurbulenceField.generate(alphaepsilon=1, L=L, Gamma=0,
-                                       Nxyz=(nx, y.size, z.size),
-                                       dxyz=(U_c * dt, dy, dz), seed=seed)
-    box = {}
-    for c, arr in zip("uvw", mtf.uvw):               # arr[x, y, z]
-        arr = arr / arr.std()                        # unit variance over the whole box
-        box[c] = xr.DataArray(arr[:t.size], dims=("t", "y", "z"),
-                              coords={"t": t, "y": y, "z": z}).transpose("t", "z", "y")
-    return box
-
-def place_on_centre(field, like, yc, zc):
-    """Evaluate a moving-frame field (z', y') at (y - yc(t), z - zc(t)) on the grid of `like` (t, z, y)."""
-    t = like.t
-    yc = xr.DataArray(yc, dims="t", coords={"t": t})
-    zc = xr.DataArray(zc, dims="t", coords={"t": t})
-    f = field.rename({"y": "yp", "z": "zp"})
-    yp = (like.y - yc).clip(float(f.yp.min()), float(f.yp.max()))
-    zp = (like.z - zc).clip(float(f.zp.min()), float(f.zp.max()))
-    out = f.interp(yp=yp, zp=zp).drop_vars(["yp", "zp"], errors="ignore")
-    return out.transpose("t", "z", "y")
+    return fig, FuncAnimation(fig, update, frames=U.sizes["t"], interval=interval)
 
 
-def reconstruct_wake(deficit, U_free, yc, zc):
-    return (U_free - place_on_centre(deficit, U_free, yc, zc)).rename("U_rec")
+# --------------------------------------------------------------------------- main
+def main(argv=None):
+    args = parse_args(argv)
+    free_path = args.free or args.les_dir / "Flowpos_n2D.nc"
+    x_d = args.x_d or find_distances(args.les_dir)
+    if not x_d:
+        raise SystemExit(f"No Flowpos_<xx>D.nc in {args.les_dir}")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    for xd in x_d:
+        wake_path = args.les_dir / f"Flowpos_{xd:02d}D.nc"
+        wake, bg, tau, ds_wake = load_shifted(wake_path, free_path, args.t_start, args.t_end, args.time_shift)
+        R = float(ds_wake.R.item())
+        t = wake["U"].t.values
+        print(f"{xd:02d}D: LES t = {t[0]:g}-{t[-1]:g} s ({len(t)} frames), background shifted by {tau:g} s")
+
+        rec, diag = reconstruct(wake, bg, R, args.seed)
+        print(f"{xd:02d}D: {int(diag['filled'].sum())} wake centres filled, U_c = {diag['U_c']:.2f} m/s, "
+              f"max sigma_add_u = {float(diag['sigma_add_u'].max()):.2f} m/s")
+
+        out = to_dataset(rec, diag, ds_wake, tau, args.seed, free_path)
+        fn = args.out_dir / f"rec_Flowpos_{xd:02d}D.nc"
+        out.to_netcdf(fn)
+        print(f"{xd:02d}D: -> {fn}")
+
+        if args.gif or args.show:
+            import matplotlib.pyplot as plt
+            from matplotlib.animation import PillowWriter
+            fig, anim = animate_field(rec["U"], diag["yc"], diag["zc"], R, xd)
+            if args.gif:
+                fn_gif = args.out_dir / f"rec_U_yz_{xd:02d}D_animation.gif"
+                anim.save(fn_gif, writer=PillowWriter(fps=args.fps), dpi=80)
+                print(f"{xd:02d}D: -> {fn_gif}")
+            if args.show:
+                plt.show()
+            plt.close(fig)
+
 
 if __name__ == "__main__":
-    # Set parameters for the reconstruction
-    stride = 1
-    dist = "05"
-    fps = 10
-    full_set = False 
-
-    # Define time interval
-    if full_set:
-        t_start, t_end = 1000, 4600
-    else:
-        t_start, t_end = 1000, 1060
-
-    # Load the LES data
-    fr_les, fr_les_up = load_les_data(full_set=full_set, dist=dist)
-
-    # Align datasets
-    ds_les, ds_les_up = load_aligned(fr_les, fr_les_up, parse=False)
-
-    # load wake and upstream planes
-    R = ds_les["R"].item()
-    U, U_up = load_frames(ds_les, ds_les_up, t_start, t_end, stride)
-    print(f'time is: {U.sizes["t"]}')
-
-    # Compute wake centres
-    centres = wake_centres(U, U_up, R)
-    valid = np.all(np.isfinite(centres), axis=1)
-    U, U_up = U.isel(t=valid), U_up.isel(t=valid)
-    centres = centres[valid]
-    yc, zc = centres[:, 0] * R, centres[:, 1] * R
-
-    # Create a common grid for moving frame velocity deficit
-    y_new, z_new = common_grid(U.y.values, U.z.values, yc, zc)
-
-    # Compute moving frame added turbulence
-    ds_sel = ds_les.sel(t=U.t.values)  # for the plot titles (x position, time range)
-
-    sigma_add, sigma_fix_les = {}, {}
-    # loop over flow field components (u, v, w)
-    for c, var in COMPONENTS.items():
-        # Load streamwise velocity component
-        if var == "U":
-            f_wake, f_free = U, U_up
-        # Load the other velocity components
-        else:
-            f_wake, f_free = load_frames(ds_les, ds_les_up, t_start, t_end,
-                                         stride, var=var)
-            f_wake, f_free = f_wake.sel(t=U.t.values), f_free.sel(t=U.t.values)
-
-        s_wake = moving_frame_std(f_wake, yc, zc, y_new, z_new)
-        s_free = moving_frame_std(f_free, yc, zc, y_new, z_new)
-
-        sigma_add[c] = taper_deficit(added_sigma(s_wake, s_free), r1=2.0 * R, r2=3.0 * R)
-        sigma_fix_les[c] = f_wake.std("t")   # for the comparison afterwards
-
-        print(sigma_add["u"].dims, float(sigma_add["u"].max()))
-        sigma_add["u"].plot()   # should be 0 at the edges, highest around the shear layer (r ≈ R)
-
-
-    # Compute moving frame mean
-    U_moving_mean = moving_frame_mean(U, yc, zc, y_new, z_new)
-    U_moving_mean_free = moving_frame_mean(U_up, yc, zc, y_new, z_new)
-    U_moving_deficit = U_moving_mean_free - U_moving_mean
-
-    # Taper the deficit to avoid artifacts at the edges of the moving frame
-    U_moving_deficit = taper_deficit(U_moving_deficit, r1=2.0 * R, r2=3.0 * R)
-
-    # Reconstruct the wake on the original LES grid
-    U_rec = reconstruct_wake(U_moving_deficit, U_up, yc, zc)
-
-    # Compute the mean velocity in the moving frame
-    r = np.sqrt(U_moving_mean.y**2 + U_moving_mean.z**2)
-    U_c = float(U_moving_mean.where(r < R).mean())
-
-    # Generate the Isotropic Mann box for the added turbulence
-    # L = D/16, the Dynamiks default (AutoScalingIsotropicMannTurbulence)
-    box = generate_unit_box(U_rec.t.values, U_rec.y.values, U_rec.z.values, U_c=U_c, L=2 * R / 16)
-
-    # Place the moving-frame std on the meandering wake centre
-    env_u = place_on_centre(sigma_add["u"], U_up, yc, zc)
-    U_rec, env_u, u_box = xr.align(U_rec, env_u, box["u"], join="exact")  # raises if the grids differ
-
-    # Add the added turbulence to the reconstructed wake
-    U_rec_turb = (U_rec + env_u * u_box).rename("U_rec_turb")
-
-    # animate the moving frame mean
-    anim = animate_field(U_rec_turb, yc, zc, R, dist)
-
-    # Save the animation
-    fn_gif = ROOT / "plots" / "reconstruction" / f"reconstructed_flow_{dist}D_fullset={full_set}.gif"
-    anim.save(fn_gif, writer=PillowWriter(fps=fps), dpi=80)
-
-    plt.show()
-
-    # Create the grid for the LES data
-    # ds_grid = create_grid(ds_les, ds_les_up)
-
-    # Print the grid dataset
-    # print(ds_grid)
+    main()
